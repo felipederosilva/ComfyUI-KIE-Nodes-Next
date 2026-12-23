@@ -1,6 +1,6 @@
 from .nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
 
-__version__ = "0.6.4"
+__version__ = "0.6.5"
 
 WEB_DIRECTORY = "./js"
 

@@ -1,22 +1,22 @@
 # KIE.ai Nodes Next for ComfyUI
 
-**Current version: 0.6.4 — November Model Refresh.** The bundled catalog combines KIE's official endpoint schemas with model-specific controls and result sockets for video, image, audio, and chat.
+**Current version: 0.6.5 — December Model Controls.** The bundled catalog follows KIE's official endpoint schemas, with dedicated modes and native ComfyUI media sockets for video, image, audio, 3D, and chat workflows.
 
-- Latest package: [`ComfyUI-KIE-Nodes-Next-v0.6.4.zip`](https://github.com/felipederosilva/ComfyUI-KIE-Nodes-Next/releases/download/v0.6.4/ComfyUI-KIE-Nodes-Next-v0.6.4.zip)
+- Latest package: [`ComfyUI-KIE-Nodes-Next-v0.6.5.zip`](https://github.com/felipederosilva/ComfyUI-KIE-Nodes-Next/releases/download/v0.6.5/ComfyUI-KIE-Nodes-Next-v0.6.5.zip)
 - Release history: [`RELEASE_NOTES.md`](RELEASE_NOTES.md)
 - Model controls audit and next improvements: [`MODEL_CONTROLS_REVIEW.md`](MODEL_CONTROLS_REVIEW.md)
 
-The November 20 refresh checked 265 live Market entries and 280 English API pages. KIE supplies 264 Market schemas. Gemini 3.8 Flash TTS retains its documented fallback. The combined inventory includes 291 IDs, including legacy IDs and provider variants, across 307 operations.
+The December 23 refresh checked 288 live Market entries and 308 official English API pages. The combined inventory includes 323 IDs across 337 operations, including legacy IDs and provider variants. Of the three entries without a live Market schema, Gemini 3.8 Flash TTS uses its previous documented definition and Claude Opus and Sonnet 5.6 use KIE's documented Anthropic Messages contract.
 
 Model nodes use each schema's own required inputs, reference counts, enums and numeric limits. Kling 4 keyframes accept a native IMAGE batch; alternative request formats expose an `input_variant` selector and are validated before upload. Live catalog refresh now also checks the Market API using your saved KIE key, with discovery requests rate limited and verified schemas cached for seven days. Catalog discovery does not generate media or spend generation credits.
 
 ### Input checks and model controls
 
-- **Kling 4.0 Flash** has distinct keyframe and reference-video nodes. **Kling Image 4.0** exposes style and subject image sockets and an ordered list of result URLs for image series. The long-image node includes e-commerce and webpage controls.
-- **GPT Image 2.6** supports the documented format controls for each variant. Use the file-path socket for SVG. GIF-capable variants return an IMAGE batch and a JSON list of frame durations. Raster variants expose transparency as a ComfyUI MASK.
-- **Seedream 5.5** exposes transparency on image generation and editing. Layer decomposition returns the base alpha mask, a LAYERS stack when the provider supplies compatible layer metadata, and the source layer JSON.
-- **Seedance 2.5 Flash** exposes reference modes and the requested last frame when KIE returns it. **Gemini Omni 1.2 Flash** exposes source video and returned first and last frames. Gemini Omni asset creation returns voice or character IDs.
-- **Nemotron 3.5 Transcribe** returns text, duration, word timings and speaker turns when present in KIE's result. **GPT 6.2** and **Gemini 4** expose their documented reasoning controls.
+- **Seedance 2.6 and 2.6 Flash**, **Wan 3 and HappyWan Prime**, **Kling 4.5 Preview**, and other video families offer dedicated nodes for their supported workflows. Choose a text, first-frame, keyframe, reference, edit, or extend node where available. Kling 3.0 Omni includes timed storyboard controls.
+- **Nano Banana 3** has dedicated text, image-edit, frame-extraction and segmentation modes. Image editing takes a native ComfyUI MASK. Nano Banana 3 and Seedream layer decomposition expose layer images and masks when KIE supplies them.
+- **GPT Image 2.6** has dedicated animation nodes on GIF-capable endpoints. Use the IMAGE batch with `fps` for uniform timing, or `frame_durations_ms_json` when frames have different durations. SVG is available from the file-path socket. Raster output exposes transparency as a MASK.
+- **ElevenLabs v4 and v4 Turbo** offer Single Voice and Dialogue nodes with voice, language and acoustic controls. **Seed Audio 1.5** returns ordered audio stems and stem labels.
+- **Seed3D 3.0** takes image or mesh references depending on the operation and exposes a native GLB socket and the original archive path. **GPT 6.3** and **Claude 5.6** expose documented reasoning levels and text/usage outputs.
 
 After upgrading, restart ComfyUI and review saved widget values on affected nodes. Existing generated node IDs and output positions are preserved. Optional media outputs can be empty when the selected format or provider response supplies no matching asset.
 

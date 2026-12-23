@@ -599,7 +599,8 @@ def _extract_parameter_hints(text: str) -> dict[str, dict[str, Any]]:
                 typ = low
                 continue
             if low in {"yes", "required", "true", "y"}:
-                required = True; continue
+                required = True
+                continue
             if low in {"no", "optional", "false", "n"}:
                 continue
             desc_cells.append(cell)
