@@ -11,7 +11,7 @@ from typing import Any
 
 from .model_controls import (
     GEMINI_OMNI_12, GPT_IMAGE_26, GPT_IMAGE_26_ECONOMY_T2I, KLING_FLASH_KEYFRAME, KLING_FLASH_REFERENCE,
-    KLING_IMAGE, KLING_LONG_IMAGE, MINIMAX_H3_IMAGES, NEMOTRON_TRANSCRIBE, SEEDANCE_FLASH,
+    KLING_IMAGE, KLING_LONG_IMAGE, MINIMAX_H3_IMAGES, NEMOTRON_TRANSCRIBE, SEEDANCE_FLASH, SEEDANCE_OMNI,
 )
 
 
@@ -246,8 +246,8 @@ def check_operation(op: dict[str, Any], payload: dict[str, Any], *, model: str =
 
     # Official Seedance/Wan docs prohibit combining frame mode with references.
     frame_models = {
-        "bytedance/seedance-2", "bytedance/seedance-2-fast", "bytedance/seedance-2-mini", "bytedance/seedance-2-5",
-        "wan/3-0-video", "wan/3-0-video-prime", SEEDANCE_FLASH,
+        "bytedance/seedance-2", "bytedance/seedance-2-fast", "bytedance/seedance-2-mini",
+        "wan/3-0-video", "wan/3-0-video-prime", *SEEDANCE_OMNI,
     }
     if model in frame_models:
         frames = any(_present(payload.get(key)) for key in ("first_frame_url", "last_frame_url"))
@@ -256,13 +256,13 @@ def check_operation(op: dict[str, Any], payload: dict[str, Any], *, model: str =
             errors.append("First/last frames and reference inputs cannot be combined. Choose frame mode or reference mode.")
         if _present(payload.get("last_frame_url")) and not _present(payload.get("first_frame_url")) and "first_frame_url" not in deferred_fields:
             errors.append("last_frame_url: connect a first frame as well.")
-    if model == SEEDANCE_FLASH:
+    if model in SEEDANCE_OMNI:
         duration = payload.get("duration")
         aspect = payload.get("aspect_ratio")
         task_type = payload.get("omni_reference_task_type")
         if isinstance(duration, int) and duration != -1 and not 4 <= duration <= 30:
-            errors.append("Seedance 2.5 Flash duration must be -1 (automatic) or 4–30 seconds.")
-        if frames and aspect not in (None, "adaptive"):
+            errors.append("Seedance duration must be -1 (automatic) or 4–30 seconds.")
+        if model == SEEDANCE_FLASH and frames and aspect not in (None, "adaptive"):
             errors.append("Seedance 2.5 Flash frame inputs require adaptive aspect ratio.")
         known_refs = refs or bool({"reference_image_urls", "reference_video_urls", "reference_audio_urls"} & deferred_fields)
         if task_type and not known_refs:
@@ -271,11 +271,15 @@ def check_operation(op: dict[str, Any], payload: dict[str, Any], *, model: str =
             errors.append("prompt: enter a video description when no frame or reference is connected.")
         if task_type in {"edit", "extend"}:
             if not _present(payload.get("reference_video_urls")) and "reference_video_urls" not in deferred_fields:
-                errors.append(f"Seedance 2.5 Flash {task_type} requires a reference video.")
+                errors.append(f"Seedance {task_type} requires a reference video.")
             if "aspect_ratio" not in deferred_fields and aspect != "adaptive":
-                errors.append(f"Seedance 2.5 Flash {task_type} requires adaptive aspect ratio.")
+                errors.append(f"Seedance {task_type} requires adaptive aspect ratio.")
         if task_type == "edit" and "duration" not in deferred_fields and duration != -1:
-            errors.append("Seedance 2.5 Flash edit requires automatic duration (-1).")
+            errors.append("Seedance edit requires automatic duration (-1).")
+    if model in {"kling-4.5-preview/text-to-video", "kling-4.5-preview/image-to-video"} and (
+        payload.get("draft") and payload.get("resolution") not in (None, "480p") and "resolution" not in deferred_fields
+    ):
+        errors.append("Kling 4.5 Preview draft mode requires 480p.")
     if model in {KLING_IMAGE, KLING_LONG_IMAGE, KLING_FLASH_KEYFRAME, KLING_FLASH_REFERENCE}:
         errors.extend(_kling_material_errors(model, payload, deferred_fields))
     if model == KLING_IMAGE and not {"mode", "count"} & deferred_fields:
@@ -319,6 +323,32 @@ def check_operation(op: dict[str, Any], payload: dict[str, Any], *, model: str =
             limit = 10 if last_frame else 15
             if not isinstance(duration, int) or not 3 <= duration <= limit:
                 errors.append(f"Gemini Omni 1.2 requires a duration from 3 to {limit} seconds in this mode.")
+    if model in {"happywan/video", "happywan/video-prime"}:
+        frames = any(_present(payload.get(name)) for name in ("first_frame_url", "last_frame_url"))
+        references = any(_present(payload.get(name)) for name in ("reference_image_urls", "reference_video_urls", "reference_audio_urls"))
+        duration = payload.get("duration")
+        aspect_ratio = payload.get("aspect_ratio", "adaptive")
+        if frames and references:
+            errors.append("HappyWan frame inputs cannot be combined with image, video, or audio references.")
+        if isinstance(duration, int) and duration != -1 and not 2 <= duration <= 45:
+            errors.append("HappyWan duration must be -1 (automatic) or 2–45 seconds.")
+        task_type = payload.get("reference_task_type")
+        if task_type in {"edit", "extend"}:
+            if not _present(payload.get("reference_video_urls")) and "reference_video_urls" not in deferred_fields:
+                errors.append(f"HappyWan {task_type} requires a reference video.")
+            if "aspect_ratio" not in deferred_fields and aspect_ratio != "adaptive":
+                errors.append(f"HappyWan {task_type} requires adaptive aspect ratio.")
+        if task_type == "edit" and "duration" not in deferred_fields and duration not in (None, -1):
+            errors.append("HappyWan edits follow the source duration. Select automatic duration (-1).")
+        if model == "happywan/video-prime":
+            resolution = payload.get("resolution")
+            if "resolution" not in deferred_fields:
+                if resolution == "4K" and payload.get("output_format", "mp4") != "mp4":
+                    errors.append("HappyWan Prime 4K requires MP4 output.")
+                if resolution != "4K" and (payload.get("dynamic_range") == "hdr" or aspect_ratio in {"UHD", "DCI"}):
+                    errors.append("HappyWan Prime HDR, UHD, and DCI are available at 4K.")
+            if frames and aspect_ratio in {"UHD", "DCI"}:
+                errors.append("HappyWan Prime first/last frame modes do not support UHD or DCI ratios.")
     if model.startswith("ltx/2-5-fast-"):
         duration = payload.get("duration")
         if (payload.get("resolution") == "1440p" or payload.get("fps") in (48, 50)) and isinstance(duration, (int, float)) and duration > 10:

@@ -19,6 +19,9 @@ def inspect_node_inputs(node_type: str, inputs: dict, connected: list) -> dict:
     if op is not None:
         op = next((candidate for candidate in load_catalog().get("operations", [])
                    if candidate.get("docs_url") == op.get("docs_url") and op.get("docs_url")), op)
+        operation_profile = getattr(cls, "OPERATION_PROFILE", None)
+        if operation_profile:
+            op = operation_profile.apply(op)
         if kind_for(op) == "llm":
             return preflight_llm_inputs(op, model, inputs, deferred_fields=connected)
         widgets = _friendly_input_types(op, model=model)
@@ -33,12 +36,19 @@ def inspect_node_inputs(node_type: str, inputs: dict, connected: list) -> dict:
         if name not in specs:
             continue
         deferred.add(name)
-        if specs[name][0] in ("IMAGE", "VIDEO", "AUDIO"):
+        if specs[name][0] in ("IMAGE", "VIDEO", "AUDIO", "MASK"):
             inputs[name] = object()  # Presence only: never open or upload connected media.
         else:
             scalar_links.add(name)
             inputs.pop(name, None)
     if op is not None:
+        if "edit_mask" in deferred:
+            deferred.add("mask_url")
+        profile = op.get("video_profile")
+        if profile and profile.image_slots and any(name in deferred for name in profile.image_slots):
+            deferred.add("image_urls")
+        if profile and profile.storyboard and any(name.startswith("shot_") for name in scalar_links):
+            deferred.update(("multi_prompt", "duration"))
         body, _ = _payload_template(op)
         hints = op.get("parameter_hints") or {}
         canonical_model = (op.get("model_aliases") or {}).get(model, model)

@@ -1,8 +1,11 @@
 import io
 import json
+import sys
 from pathlib import Path
 
 from PIL import Image
+import pytest
+import torch
 
 from kie import media, model_outputs
 
@@ -49,18 +52,24 @@ def test_animated_gif_returns_all_frames_and_timing(monkeypatch, tmp_path):
     assert mask.max() == 0
     assert durations == [100, 250]
     assert Path(path).suffix == ".gif"
+    _, (_, _, timing, fps) = model_outputs.model_image_result(
+        client, "gpt-image-2-6/flare-text-to-image", {}, "https://test.example/result.gif", "test", "gif",
+    )
+    assert json.loads(timing) == [100, 250]
+    assert fps == 0
 
 
 def test_svg_is_preserved_as_file_with_no_raster(monkeypatch, tmp_path):
     _stub_storage(monkeypatch, tmp_path)
     data = b'<svg xmlns="http://www.w3.org/2000/svg" />'
     client = type("Client", (), {"download_bytes": lambda self, url: data})()
-    image, (mask, path, durations) = model_outputs.model_image_result(
+    image, (mask, path, durations, fps) = model_outputs.model_image_result(
         client, "gpt-image-2-6/flare-text-to-image", {}, "https://test.example/no-suffix", "test", "svg",
     )
 
     assert image is None and mask is None
     assert json.loads(durations) == []
+    assert fps == 0
     assert Path(path).suffix == ".svg"
     assert Path(path).read_bytes() == data
 
@@ -86,7 +95,7 @@ def test_seedream_layer_stack_preserves_bbox_order_and_alpha(monkeypatch, tmp_pa
     record = {"resultJson": json.dumps({"resultUrls": urls, "resultObject": {"layers_data": layers}})}
 
     preferred = model_outputs.primary_result_url(record, urls[1:], kind="image")
-    result, (mask, stack, metadata) = model_outputs.model_image_result(
+    result, (mask, stack, metadata, images, masks) = model_outputs.model_image_result(
         Client(), "seedream/5-5-layer-decomposition", record, preferred, "test", "png",
     )
 
@@ -98,6 +107,8 @@ def test_seedream_layer_stack_preserves_bbox_order_and_alpha(monkeypatch, tmp_pa
     top = stack["layers"][-1]
     assert (top["x"], top["y"], top["w"], top["h"]) == (3, 1, 5, 3)
     assert top["mask"].min() == 1
+    assert images[1] is top["image"]
+    assert masks[1] is top["mask"]
     assert json.loads(metadata) == layers
 
 
@@ -132,14 +143,99 @@ def test_gemini_omni_stills_and_synchronous_asset_identifiers(monkeypatch):
     assert model_outputs.direct_asset_result("/api/v1/omni/character/create", character) == ("character-1", "Jenny", first, "")
 
 
-def test_kling_ordered_urls_do_not_force_all_8k_images_to_decode(monkeypatch):
+def test_kling_series_returns_ordered_urls_and_native_image_batch(monkeypatch):
     first, second = "https://test.example/first", "https://test.example/second"
     loaded = []
-    monkeypatch.setattr(model_outputs, "download_image_tensor", lambda client, url: loaded.append(url) or "image")
-    assert model_outputs.model_image_result(
-        None, "kling-4-0/image", {"response": {"resultUrls": [first, second]}}, first, "test", "png",
-    ) == ("image", ([first, second],))
-    assert loaded == [first]
+    frames = {first: torch.ones((1, 2, 3, 3)), second: torch.zeros((1, 2, 3, 3))}
+    monkeypatch.setattr(model_outputs, "download_image_tensor", lambda client, url: loaded.append(url) or frames[url])
+    image, (urls, batch, images) = model_outputs.model_image_result(
+        None, "kling-4-0/image", {"response": {"resultUrls": [first, second, first]}}, first, "test", "png",
+    )
+    assert torch.equal(image, frames[first])
+    assert urls == [first, second, first]
+    assert batch.shape == (3, 2, 3, 3)
+    assert batch[:, 0, 0, 0].tolist() == [1, 0, 1]
+    assert image.untyped_storage().data_ptr() == batch.untyped_storage().data_ptr()
+    assert torch.equal(images[1], frames[second])
+    assert loaded == [first, second]
+
+
+def test_nano_banana_layers_compose_on_the_original_canvas(monkeypatch, tmp_path):
+    _stub_storage(monkeypatch, tmp_path)
+    base, layer = "https://test.example/background", "https://test.example/cutout"
+    files = {
+        base: _raster_bytes("RGB", (4, 3), "black"),
+        layer: _raster_bytes("RGBA", (4, 3), (0, 128, 255, 64)),
+    }
+    client = type("Client", (), {"download_bytes": lambda self, url: files[url]})()
+    image, (mask, stack, batch, images, batch_masks, masks) = model_outputs.model_image_result(
+        client, "nano-banana-3-layer-decomposition", {"response": {"resultUrls": [base, layer]}}, base, "test", "png",
+    )
+    assert stack["canvas"] == (4, 3)
+    assert stack["layers"][0]["image"] is image
+    assert stack["layers"][0]["mask"] is mask
+    assert stack["layers"][1]["image"] is images[0]
+    assert stack["layers"][1]["mask"] is masks[0]
+    assert (stack["layers"][1]["x"], stack["layers"][1]["y"]) == (0, 0)
+    assert batch.shape == (1, 3, 4, 3)
+    assert batch_masks.shape == (1, 3, 4)
+
+
+def test_segment_keeps_mixed_size_cutouts_on_list_outputs(monkeypatch, tmp_path):
+    _stub_storage(monkeypatch, tmp_path)
+    first, second = "https://test.example/object-a", "https://test.example/object-b"
+    files = {
+        first: _raster_bytes("RGBA", (4, 3), (255, 0, 0, 128)),
+        second: _raster_bytes("RGBA", (3, 4), (0, 0, 255, 0)),
+    }
+    client = type("Client", (), {"download_bytes": lambda self, url: files[url]})()
+    image, (mask, batch, images, batch_masks, masks) = model_outputs.model_image_result(
+        client, "nano-banana-3-segment", {"response": {"resultUrls": [first, second]}}, first, "test", "png",
+    )
+    assert batch is None and batch_masks is None
+    assert images[0] is image and masks[0] is mask
+    assert [tuple(item.shape) for item in images] == [(1, 3, 4, 3), (1, 4, 3, 3)]
+    assert torch.all(masks[1] == 1)
+
+
+def test_seed_audio_separation_preserves_order_and_groups_multiple_speakers(monkeypatch):
+    urls = [f"https://test.example/{track}" for track in ("line-1", "background", "line-2", "effect")]
+    kinds = ["speaker", "bgm", "speaker", "sfx"]
+    downloads = []
+
+    def download(client, url, *, output_format=""):
+        downloads.append((url, output_format))
+        return ("audio", url)
+
+    monkeypatch.setattr(model_outputs, "download_audio_object", download)
+    record = {"resultJson": json.dumps({"resultUrls": urls, "resultObject": {"layers_data": kinds}})}
+    primary, (tracks, speakers, effects, music, track_urls, track_types) = model_outputs.model_audio_result(
+        None, record, urls[0], "test", "wav",
+    )
+    assert model_outputs.model_output_kind("bytedance/seed-audio-1-5-video-dubbing", "video") == "audio"
+    assert primary == ("audio", urls[0])
+    assert track_urls == urls
+    assert json.loads(track_types) == kinds
+    assert speakers == [tracks[0], tracks[2]]
+    assert effects == [tracks[3]]
+    assert music == [tracks[1]]
+    assert downloads == [(url, "wav") for url in urls]
+
+
+def test_wav_stem_fallback_preserves_channels_and_local_format(monkeypatch, tmp_path):
+    pytest.importorskip("av")
+    _stub_storage(monkeypatch, tmp_path)
+    monkeypatch.setitem(sys.modules, "torchaudio", None)
+    stereo = torch.tensor([[[0.5] * 64, [-0.25] * 64]])
+    media_file = media.audio_to_wav_bytes({"waveform": stereo, "sample_rate": 16000})
+    client = type("Client", (), {"download_bytes": lambda self, url: media_file})()
+
+    stem = media.download_audio_object(client, "https://test.example/stem", output_format="wav")
+
+    assert stem["sample_rate"] == 16000
+    assert stem["waveform"].shape == (1, 2, 64)
+    assert torch.allclose(stem["waveform"], stereo, atol=0.0001)
+    assert next(tmp_path.iterdir()).suffix == ".wav"
 
 
 def test_nemotron_keeps_transcript_and_documented_speaker_timestamps(monkeypatch, tmp_path):

@@ -99,3 +99,23 @@ class TestModelSpecificChat(unittest.TestCase):
                 self.generated._execute_llm(self.operation("gemini-4-carbon"), "gemini-4-carbon",
                                             {"prompt": "Describe this shot.", "reasoning_effort": "xhigh"})
         client.assert_not_called()
+
+    def test_claude_adaptive_messages_use_typed_blocks_and_effort(self):
+        for model in ("claude-opus-5-6", "claude-sonnet-5-6"):
+            with self.subTest(model=model):
+                operation = self.operation(model)
+                self.assertEqual(operation["endpoint"], "/anthropic/v1/messages")
+                widgets = self.generated._llm_input_types(operation)["optional"]
+                self.assertEqual(widgets["max_tokens"][1]["max"], 128000)
+                self.assertEqual(widgets["reasoning_effort"][1]["default"], "medium")
+                self.assertNotIn("thinking", widgets)
+                outputs, body = self.execute(model, {
+                    "type": "message", "content": [
+                        {"type": "thinking", "thinking": "Plan the answer."},
+                        {"type": "text", "text": "Shot one."},
+                    ], "usage": {"output_tokens": 12},
+                }, reasoning_effort="xhigh", images=object())
+                self.assertEqual(body["output_config"], {"effort": "xhigh"})
+                self.assertEqual(body["messages"][-1]["content"][0]["source"]["type"], "url")
+                self.assertEqual(outputs[0], "Shot one.")
+                self.assertEqual(json.loads(outputs[3]), {"output_tokens": 12})

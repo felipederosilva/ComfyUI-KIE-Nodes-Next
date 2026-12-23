@@ -12,11 +12,14 @@ from ..kie.catalog import load_catalog, operation_by_label, resolve_operation
 from ..kie.client import KIEAPIError, KIEClient, pretty_json
 from ..kie.helpers import make_client, parse_object_json
 from ..kie.model_outputs import (
+    MODEL_LIST_OUTPUTS,
     NEMOTRON_TRANSCRIBE,
     direct_asset_output_names,
     direct_asset_result,
+    model_audio_result,
     model_image_result,
     model_output_slots,
+    model_output_kind,
     model_video_result,
     nemotron_result,
     primary_result_url,
@@ -25,8 +28,21 @@ from ..kie.settings import record_credit_usage, save_last_credits
 from ..kie.capabilities import check_operation, operation_capabilities, require_valid
 from ..kie.model_controls import GEMINI_OMNI_12, GPT_IMAGE_26, KIE_PROVIDER_DEFAULT, input_field_options, normalize_model_input
 from ..kie.task_history import record_task
+from ..kie.node_presentation import model_output_tooltips, present_model_inputs
+from ..kie.image_profiles import image_profiles_for
+from ..kie.speech_profiles import speech_profiles_for
+from ..kie.video_profiles import video_profiles_for
+from ..kie.special_results import (
+    MODERATION_MODEL,
+    SEED3D_IMAGE,
+    SEED3D_MODELS,
+    SEED3D_TEXTURE,
+    apply_special_inputs,
+    moderation_result,
+    seed3d_result,
+)
 
-KIE_GENERATED_BUILD = "0.6.4"
+KIE_GENERATED_BUILD = "0.6.5"
 
 from ..kie.media import (
     download_audio_object,
@@ -502,6 +518,7 @@ def _friendly_input_types(op: dict[str, Any], *, model: str = "") -> dict[str, d
     required: dict[str, Any] = {}
     optional: dict[str, Any] = {}
     hints = op.get("parameter_hints") or {}
+    profile = op.get("video_profile")
     variants = _input_variants(op)
     if variants:
         titles = [str(branch.get("title") or f"Option {index + 1}") for index, branch in enumerate(variants)]
@@ -510,7 +527,8 @@ def _friendly_input_types(op: dict[str, Any], *, model: str = "") -> dict[str, d
     callback_names = {"callBackUrl", "callbackUrl", "callback_url"}
     has_callback = bool(callback_names.intersection(body) or callback_names.intersection(hints)) or market
     for field in callback_names:
-        body.pop(field, None); query.pop(field, None)
+        body.pop(field, None)
+        query.pop(field, None)
     if market:
         body.pop("model", None)
 
@@ -519,6 +537,14 @@ def _friendly_input_types(op: dict[str, Any], *, model: str = "") -> dict[str, d
         if name in callback_names or (name == "model" and model):
             continue
         hint = hints.get(name) or {}
+        if profile:
+            if name in profile.constants or (profile.storyboard and name in {"duration", "multi_prompt"}):
+                continue
+            if name == "image_urls" and profile.image_slots:
+                for index, slot in enumerate(profile.image_slots):
+                    group = required if index < hint.get("minItems", 1) else optional
+                    group[slot] = ("IMAGE", {"tooltip": "Connect one image for this frame."})
+                continue
         if "default" in hint: value = hint["default"]
         elif name in body: value = body.get(name)
         elif name in query: value = query.get(name)
@@ -569,6 +595,15 @@ def _friendly_input_types(op: dict[str, Any], *, model: str = "") -> dict[str, d
 
     # Polished model nodes wait for their result. Advanced submit/status nodes remain
     # available separately for users who intentionally want asynchronous workflows.
+    if profile and profile.storyboard:
+        for index in range(1, 7):
+            group = required if index == 1 else optional
+            prompt_tip = "Describe one shot, up to 512 characters. Leave unused shots blank."
+            group[f"shot_{index}_prompt"] = ("STRING", {"default": "", "multiline": True, "tooltip": prompt_tip})
+            group[f"shot_{index}_seconds"] = ("INT", {
+                "default": 5 if index == 1 else 1, "min": 1, "max": 12, "step": 1,
+                "tooltip": "Length of this shot. The active shots must add up to 3–15 seconds.",
+            })
     if str(op.get("method") or "POST").upper() != "GET":
         optional["timeout_seconds"] = ("INT", {"default": 1200, "min": 30, "max": 7200, "step": 30})
     if has_callback:
@@ -576,6 +611,15 @@ def _friendly_input_types(op: dict[str, Any], *, model: str = "") -> dict[str, d
             "STRING",
             {"default": "", "multiline": False, "tooltip": "Optional KIE callback URL. Leave empty for normal ComfyUI use."},
         )
+    if model == SEED3D_IMAGE:
+        optional["face_count"] = ("INT", {"default": 0, "min": 0, "max": 3_500_000, "step": 1,
+                                          "tooltip": "0 lets Seed3D select the count. Other values depend on geometry quality."})
+    if model == SEED3D_TEXTURE:
+        url_widget = required.pop("mesh_url", ("STRING", {"default": ""}))
+        optional["mesh_url"] = ("STRING", {**url_widget[1], "default": ""})
+        optional["mesh"] = ("FILE_3D_GLB", {"tooltip": "Direct GLB file input. Use one mesh or a direct URL."})
+    if model == MODERATION_MODEL and "text" in optional:
+        optional["text"] = ("STRING", {**optional["text"][1], "default": "", "multiline": True})
     if model == "wan/2-7-videoedit":
         optional["reference_image_url"] = (
             "STRING", {"default": "", "multiline": False,
@@ -592,7 +636,9 @@ def _friendly_input_types(op: dict[str, Any], *, model: str = "") -> dict[str, d
                 "tooltip": "Expert-only payload overrides for APIs whose documentation has no request schema yet.",
             },
         )
-    return {"required": required, "optional": optional}
+    inputs = {"required": required, "optional": optional}
+    input_profile = op.get("input_profile") or op.get("image_profile")
+    return input_profile.present_inputs(inputs) if input_profile else inputs
 
 
 # ------------------------------ payload building ----------------------------
@@ -666,9 +712,13 @@ def _collect_media_aliases(client: KIEClient, field: str, example: Any, kwargs: 
 def _build_payload(client: KIEClient, op: dict[str, Any], kwargs: dict[str, Any], *, model: str = "", dry_run: bool = False) -> dict[str, Any]:
     model = (op.get("model_aliases") or {}).get(model, model)
     op = _operation_for_variant(op, kwargs)
+    input_profile = op.get("input_profile") or op.get("image_profile")
+    if input_profile:
+        kwargs = input_profile.prepare(kwargs)
     body, query, market = _request_templates(op)
     hints = op.get("parameter_hints") or {}
-    out: dict[str, Any] = {}
+    profile = op.get("video_profile")
+    out: dict[str, Any] = dict(profile.constants) if profile else {}
     callback_names = {"callBackUrl", "callbackUrl", "callback_url"}
     path_names = set(str(x) for x in (op.get("path_params") or []))
 
@@ -678,6 +728,17 @@ def _build_payload(client: KIEClient, op: dict[str, Any], kwargs: dict[str, Any]
         if name == "model" and model:
             continue
         hint = hints.get(name) or {}
+        if profile:
+            if name in profile.constants or (profile.storyboard and name in {"duration", "multi_prompt"}):
+                continue
+            if name == "image_urls" and profile.image_slots:
+                frame_urls = [
+                    _media_value(client, slot + "_url", kwargs[slot], dry_run=dry_run)
+                    for slot in profile.image_slots if kwargs.get(slot) is not None
+                ]
+                if frame_urls:
+                    out[name] = frame_urls
+                continue
         is_boolean = _is_boolean_hint(hint)
         example = body.get(name, query.get(name, _hint_default(hint)))
         aliased_urls = None if is_boolean else _collect_media_aliases(client, name, example, kwargs, dry_run=dry_run, hint=hint, model=model)
@@ -719,10 +780,30 @@ def _build_payload(client: KIEClient, op: dict[str, Any], kwargs: dict[str, Any]
         str(kwargs.get("expert_override_json") or kwargs.get("advanced_json") or "{}"),
         "expert_override_json",
     )
+    if profile and advanced:
+        raise ValueError("Expert overrides are available on the full model node. Use the documented controls for this video mode.")
     out.update(advanced)
+    if profile and profile.storyboard:
+        shots = []
+        for index in range(1, 7):
+            prompt = str(kwargs.get(f"shot_{index}_prompt") or "").strip()
+            if prompt:
+                duration = kwargs.get(f"shot_{index}_seconds", 5 if index == 1 else 1)
+                if not isinstance(duration, int) or isinstance(duration, bool):
+                    raise ValueError(f"Shot {index} duration must be a whole number of seconds.")
+                shots.append({"prompt": prompt, "duration": duration})
+        if shots:
+            out["multi_prompt"] = shots
+            out["duration"] = sum(shot["duration"] for shot in shots)
+            if not str(out.get("prompt") or "").strip():
+                max_chars = int((hints.get("prompt") or {}).get("maxLength") or 3072)
+                out["prompt"] = " ".join(shot["prompt"] for shot in shots)[:max_chars]
     if model.startswith(GPT_IMAGE_26) and out.get("output_format") == "svg" and "svg" not in out and kwargs.get("svg_model"):
         out["svg"] = {"model": kwargs["svg_model"]}
+    if input_profile:
+        input_profile.apply_payload(client, out, kwargs, dry_run=dry_run)
     normalize_model_input(model, out)
+    apply_special_inputs(client, model, out, kwargs, dry_run=dry_run)
     if model == "wan/2-7-videoedit":
         legacy_url = str(kwargs.get("reference_image_url") or "").strip()
         if legacy_url and kwargs.get("reference_image") is not None:
@@ -747,6 +828,11 @@ def preflight_model_inputs(op: dict[str, Any], model: str, kwargs: dict[str, Any
     """Use the same payload builder without uploading or creating an API client."""
     model = (op.get("model_aliases") or {}).get(model, model)
     op = _operation_for_variant(op, kwargs)
+    deferred_fields = set(deferred_fields)
+    input_profile = op.get("input_profile")
+    if input_profile:
+        kwargs = {**kwargs, "_deferred_input_fields": deferred_fields}
+        deferred_fields |= input_profile.provider_fields_for_links(deferred_fields)
     payload = _build_payload(None, op, kwargs, model=model, dry_run=True)
     for name in op.get("path_params") or []:
         if name in kwargs:
@@ -759,7 +845,25 @@ def preflight_model_inputs(op: dict[str, Any], model: str, kwargs: dict[str, Any
         name for name in payload if not _is_boolean_hint(hints.get(name) or {})
         and (_is_image_field(name) or _is_video_field(name) or _is_audio_field(name))
     }
-    return check_operation(op, payload, model=model, media_fields=media_fields, deferred_fields=deferred_fields)
+    if "mesh" in deferred_fields and model == SEED3D_TEXTURE:
+        deferred_fields.add("mesh_url")
+    report = check_operation(op, payload, model=model, media_fields=media_fields, deferred_fields=deferred_fields)
+    if (model == MODERATION_MODEL and not {"image_url", "text"} & deferred_fields
+            and not payload.get("image_url") and not str(payload.get("text") or "").strip()):
+        report["errors"].append("Moderation requires text, one image, or both.")
+        report["valid"] = False
+    profile = op.get("video_profile")
+    if profile:
+        errors = report["errors"]
+        if profile.refs_required and not any(payload.get(name) or name in deferred_fields for name in profile.refs_required):
+            errors.append("Connect at least one documented reference input for this video mode.")
+        if profile.image_slots and kwargs.get("last_frame") is not None and kwargs.get("first_frame") is None and "first_frame" not in deferred_fields:
+            errors.append("Connect the first frame as well as the last frame.")
+        if profile.storyboard and "multi_prompt" not in deferred_fields:
+            if not str(kwargs.get("shot_1_prompt") or "").strip():
+                errors.append("Enter a prompt for the first storyboard shot.")
+        report["valid"] = not errors
+    return report
 
 
 def _build_query(client: KIEClient, op: dict[str, Any], kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -872,7 +976,8 @@ def _wait_direct(client: KIEClient, op: dict[str, Any], task_id: str, timeout: i
         last = client.raw_api_request("GET", endpoint, query={"taskId": task_id})
         data = last.get("data") if isinstance(last, dict) else None
         if not isinstance(data, dict):
-            time.sleep(interval); continue
+            time.sleep(interval)
+            continue
         if mode == "suno":
             status = str(data.get("status") or "").upper()
             if status == "SUCCESS": return last
@@ -897,6 +1002,16 @@ def _wait_direct(client: KIEClient, op: dict[str, Any], task_id: str, timeout: i
 
 
 def _output_signature(kind: str):
+    if kind == "mesh":
+        return (
+            ("FILE_3D_GLB", "STRING", "STRING", "STRING", "STRING", "FLOAT", "FLOAT"),
+            ("mesh", "archive_path", "url", "task_id", "raw_json", "credits_consumed", "credits_left"),
+        )
+    if kind == "moderation":
+        return (
+            ("BOOLEAN", "STRING", "STRING", "STRING", "STRING", "STRING", "FLOAT", "FLOAT"),
+            ("passed", "verdict", "nsfw_level", "details_json", "task_id", "raw_json", "credits_consumed", "credits_left"),
+        )
     if kind == "image":
         return ("IMAGE", "STRING", "STRING", "STRING", "STRING", "FLOAT", "FLOAT"), ("image", "url", "all_urls_json", "task_id", "raw_json", "credits_consumed", "credits_left")
     if kind == "video":
@@ -961,14 +1076,16 @@ def _result_for_kind(
     url = urls[0] if urls else ""
     all_urls_json = json.dumps(all_urls, ensure_ascii=False, indent=2)
     slots = model_output_slots(model, kind)
-    if slots and kind in {"image", "video"}:
+    if slots and kind in {"image", "video", "audio"}:
         url = primary_result_url(payload, urls, kind=kind)
         if not url:
             raise KIEAPIError(f"KIE task {task_id} completed but returned no {kind} URL.", payload=payload)
         if kind == "image":
             media, extra_outputs = model_image_result(client, model, payload, url, task_id, output_format)
-        else:
+        elif kind == "video":
             media, extra_outputs = model_video_result(client, model, payload, url, task_id)
+        else:
+            media, extra_outputs = model_audio_result(client, payload, url, task_id, output_format)
         outputs = (media, url, all_urls_json, task_id, pretty_json(payload), credits)
         receipt = _credit_receipt(client, outputs, credits, credits_before, receipt_id=task_id)
         receipt["result"] += extra_outputs
@@ -983,7 +1100,8 @@ def _result_for_kind(
         return _credit_receipt(client, outputs, credits, credits_before, receipt_id=task_id)
     if kind == "audio":
         if not url: raise KIEAPIError("KIE task completed but returned no audio URL.", payload=payload)
-        outputs = (download_audio_object(client, url), url, all_urls_json, task_id, pretty_json(payload), credits)
+        audio = download_audio_object(client, url, output_format=output_format) if output_format else download_audio_object(client, url)
+        outputs = (audio, url, all_urls_json, task_id, pretty_json(payload), credits)
         return _credit_receipt(client, outputs, credits, credits_before, receipt_id=task_id)
     if kind == "text":
         if model == NEMOTRON_TRANSCRIBE:
@@ -1025,7 +1143,12 @@ def _llm_effort_schema(op: dict[str, Any]) -> dict[str, Any]:
     generation = (properties.get("generationConfig") or {}).get("properties") or {}
     thinking = (generation.get("thinkingConfig") or {}).get("properties") or {}
     reasoning = (properties.get("reasoning") or {}).get("properties") or {}
-    return thinking.get("thinkingLevel") or properties.get("reasoning_effort") or reasoning.get("effort") or {}
+    output_config = (properties.get("output_config") or {}).get("properties") or {}
+    return thinking.get("thinkingLevel") or properties.get("reasoning_effort") or reasoning.get("effort") or output_config.get("effort") or {}
+
+
+def _uses_adaptive_claude(op: dict[str, Any]) -> bool:
+    return op.get("market_catalog_id") in {"claude-opus-5-6", "claude-sonnet-5-6"}
 
 
 def _llm_choices(schema: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
@@ -1056,8 +1179,8 @@ def _llm_text_format_schema(op: dict[str, Any]) -> dict[str, Any]:
     return fields if {"type", "name", "strict", "schema"}.issubset(fields) else {}
 
 
-def _is_gpt_62(op: dict[str, Any]) -> bool:
-    return op.get("market_catalog_id") in {"gpt-6-2-sol", "gpt-6-2-astra"}
+def _uses_documented_responses(op: dict[str, Any]) -> bool:
+    return op.get("market_catalog_id") in {"gpt-6-2-sol", "gpt-6-2-astra", "gpt-6-3-astra"}
 
 
 def _llm_input_types(op: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -1078,7 +1201,7 @@ def _llm_input_types(op: dict[str, Any]) -> dict[str, dict[str, Any]]:
     }
     optional: dict[str, Any] = {
         "system_prompt": ("STRING", {"default": "", "multiline": True}),
-        "stream": ("BOOLEAN", {"default": bool((properties.get("stream") or {}).get("default", True)) if _is_gpt_62(op) else False}),
+        "stream": ("BOOLEAN", {"default": bool((properties.get("stream") or {}).get("default", True)) if _uses_documented_responses(op) else False}),
         "tools_json": ("STRING", {"default": "[]", "multiline": True, "tooltip": "Optional function/tool definitions supported by this model endpoint."}),
         "history_json": ("STRING", {"default": "[]", "multiline": True, "tooltip": "Optional prior message/input array as JSON."}),
     }
@@ -1087,15 +1210,19 @@ def _llm_input_types(op: dict[str, Any]) -> dict[str, dict[str, Any]]:
         optional["reasoning_effort"] = _llm_choices(effort_schema)
         if is_openai_reasoning:
             optional["web_search"] = ("BOOLEAN", {"default": False, "tooltip": "Use KIE's web-search tool where this endpoint supports it."})
-        if is_responses_api and (not _is_gpt_62(op) or "max_output_tokens" in properties):
+        if is_responses_api and (not _uses_documented_responses(op) or "max_output_tokens" in properties):
             optional["max_output_tokens"] = ("INT", {"default": 4096, "min": 1, "max": 131072, "step": 1})
     elif is_gemini_native and _llm_gemini_native_image_files(op):
         optional["images"] = ("IMAGE", {"tooltip": "Optional images in a batch. At most 10 files total."})
     elif (mentions_images or (endpoint.startswith("/gemini-") and properties.get("messages"))) and not is_claude and not is_gemini_native:
         optional["images"] = ("IMAGE",)
     if is_claude:
-        optional["max_tokens"] = ("INT", {"default": 4096, "min": 1, "max": 131072, "step": 1})
-        optional["thinking"] = ("BOOLEAN", {"default": False})
+        max_tokens = int((properties.get("max_tokens") or {}).get("maximum") or 131072)
+        optional["max_tokens"] = ("INT", {"default": 4096, "min": 1, "max": max_tokens, "step": 1})
+        if _uses_adaptive_claude(op):
+            optional["images"] = ("IMAGE",)
+        else:
+            optional["thinking"] = ("BOOLEAN", {"default": False})
     elif any(str(k).lower() in {"max_tokens", "max_output_tokens"} for k in (op.get("parameter_hints") or {})):
         optional["max_tokens"] = ("INT", {"default": 4096, "min": 1, "max": 131072, "step": 1})
     optional["expert_override_json"] = (
@@ -1151,8 +1278,9 @@ def preflight_llm_inputs(op: dict[str, Any], model: str, kwargs: dict[str, Any],
     for name in ("max_tokens", "max_output_tokens"):
         if name in kwargs and name not in deferred:
             value = kwargs[name]
-            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 131072:
-                errors.append(f"{name}: choose an integer from 1 to 131072.")
+            maximum = int((_llm_properties(op).get(name) or {}).get("maximum") or 131072)
+            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
+                errors.append(f"{name}: choose an integer from 1 to {maximum}.")
     if "reasoning_effort" in kwargs and "reasoning_effort" not in deferred:
         choices, _ = _llm_choices(_llm_effort_schema(op))
         if kwargs["reasoning_effort"] not in choices:
@@ -1309,8 +1437,12 @@ def _execute_llm(op: dict[str, Any], model: str, kwargs: dict[str, Any]):
                 body["generationConfig"] = {"thinkingConfig": thinking}
     elif "claude" in family or endpoint.startswith("/claude/"):
         messages = list(history) if isinstance(history, list) else []
-        # Keep simple text prompt first-class. Multimodal Claude payloads can still be supplied through history_json/expert_override_json.
-        messages.append({"role": "user", "content": prompt})
+        adaptive = _uses_adaptive_claude(op)
+        content: Any = prompt
+        if adaptive and image_urls:
+            content = [{"type": "image", "source": {"type": "url", "url": url}} for url in image_urls]
+            content.append({"type": "text", "text": prompt})
+        messages.append({"role": "user", "content": content})
         body: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -1319,7 +1451,11 @@ def _execute_llm(op: dict[str, Any], model: str, kwargs: dict[str, Any]):
         }
         if system_prompt: body["system"] = system_prompt
         if tools: body["tools"] = tools
-        if "thinking" in kwargs: body["thinkingFlag"] = bool(kwargs.get("thinking"))
+        if adaptive:
+            effort = kwargs.get("reasoning_effort") or "medium"
+            body["output_config"] = {"effort": effort}
+        elif "thinking" in kwargs:
+            body["thinkingFlag"] = bool(kwargs.get("thinking"))
     elif endpoint.endswith("/v1/responses") or "gpt" in family or "codex" in family:
         input_items = list(history) if isinstance(history, list) else []
         content: list[dict[str, Any]] = [{"type": "input_text", "text": prompt}]
@@ -1327,22 +1463,22 @@ def _execute_llm(op: dict[str, Any], model: str, kwargs: dict[str, Any]):
         input_items.append({"role": "user", "content": content})
         body = {"model": model, "input": input_items, "reasoning": {"effort": effort}}
         if system_prompt:
-            if _is_gpt_62(op) and "instructions" not in properties:
+            if _uses_documented_responses(op) and "instructions" not in properties:
                 input_items.insert(0, {"role": "developer", "content": [{"type": "input_text", "text": system_prompt}]})
             else:
                 body["instructions"] = system_prompt
         if endpoint.endswith("/v1/responses") and kwargs.get("max_output_tokens") and (
-            not _is_gpt_62(op) or "max_output_tokens" in properties
+            not _uses_documented_responses(op) or "max_output_tokens" in properties
         ):
             body["max_output_tokens"] = int(kwargs["max_output_tokens"])
         if bool(kwargs.get("web_search")):
             body["tools"] = [{"type": "web_search"}]
         elif tools:
             body["tools"] = tools
-        stream_default = (properties.get("stream") or {}).get("default", True) if _is_gpt_62(op) else False
+        stream_default = (properties.get("stream") or {}).get("default", True) if _uses_documented_responses(op) else False
         if kwargs.get("stream", stream_default):
             body["stream"] = True
-        elif _is_gpt_62(op):
+        elif _uses_documented_responses(op):
             body["stream"] = False
         if _llm_text_format_schema(op) and kwargs.get("output_schema_json"):
             schema = parse_object_json(str(kwargs["output_schema_json"]), "output_schema_json")
@@ -1569,6 +1705,17 @@ def _market_execute(op: dict[str, Any], model: str, kind: str, kwargs: dict[str,
 
     task_id = task_ids[-1]
     payload_out = result.raw
+    if kind == "mesh":
+        if not result.urls:
+            raise KIEAPIError("Seed3D completed without a result ZIP.", payload=payload_out)
+        url = result.urls[0]
+        mesh, archive_path = seed3d_result(client, url, payload.get("file_format", "glb"))
+        outputs = (mesh, archive_path, url, task_id, pretty_json(payload_out), result.credits_consumed)
+        return _credit_receipt(client, outputs, result.credits_consumed, credits_before, receipt_id=task_id)
+    if kind == "moderation":
+        verdict = moderation_result(payload_out)
+        outputs = (*verdict, task_id, pretty_json(payload_out), result.credits_consumed)
+        return _credit_receipt(client, outputs, result.credits_consumed, credits_before, receipt_id=task_id)
     if kind in {"image", "video", "audio", "text"}:
         return _result_for_kind(
             client, kind, payload_out, task_id, result.credits_consumed, credits_before,
@@ -1627,11 +1774,17 @@ def _direct_execute(op: dict[str, Any], model: str, kind: str, kwargs: dict[str,
     return (pretty_json(payload), (_all_urls(payload) or [""])[0], task_id)
 
 
-def make_model_node(op: dict[str, Any], model: str = ""):
-    title = display_name_for(op, model)
+def make_model_node(op: dict[str, Any], model: str = "", *, profile=None):
+    title = profile.title if profile is not None else display_name_for(op, model)
     category = category_for(op)
     resolved_model = model or _model_from_op(op)
-    kind = "text" if resolved_model == NEMOTRON_TRANSCRIBE else kind_for(op)
+    kind = model_output_kind(resolved_model, kind_for(op))
+    if resolved_model in SEED3D_MODELS:
+        kind = "mesh"
+        category = "KIE Next/3D/ByteDance/Seed3D"
+    elif resolved_model == MODERATION_MODEL:
+        kind = "moderation"
+        category = "KIE Next/Utility/Moderation"
     is_llm = kind == "llm"
     endpoint = str(op.get("endpoint") or "")
     market = endpoint == "/api/v1/jobs/createTask"
@@ -1647,23 +1800,31 @@ def make_model_node(op: dict[str, Any], model: str = ""):
     class GeneratedKIEModelNode:
         OP = op
         MODEL = resolved_model
+        OPERATION_PROFILE = profile
+
         @classmethod
         def INPUT_TYPES(cls):
             # Node metadata must be local: resolving missing docs here blocks
             # ComfyUI's whole /object_info request on network timeouts.
             current = operation_by_label(str(cls.OP.get("label") or ""), docs_url=str(cls.OP.get("docs_url") or "")) or cls.OP
-            return _llm_input_types(current) if is_llm else _friendly_input_types(current, model=cls.MODEL)
+            if profile is not None:
+                current = profile.apply(current)
+            inputs = _llm_input_types(current) if is_llm else _friendly_input_types(current, model=cls.MODEL)
+            return present_model_inputs(inputs, structured=bool(current.get("parameter_hints") or current.get("input_schema")))
 
         RETURN_TYPES = return_types
         RETURN_NAMES = return_names
-        OUTPUT_IS_LIST = tuple(name == "result_urls" for name in return_names)
+        OUTPUT_TOOLTIPS = model_output_tooltips(return_names)
+        OUTPUT_IS_LIST = tuple(name in MODEL_LIST_OUTPUTS for name in return_names)
         FUNCTION = "execute"
         CATEGORY = category
-        DESCRIPTION = str(op.get("summary") or f"KIE.ai • {title}")[:700]
+        DESCRIPTION = str(profile.description if profile is not None else op.get("summary") or f"KIE.ai • {title}")[:700]
 
         def execute(self, **kwargs):
             current = resolve_operation(str(self.OP.get("label") or ""), docs_url=str(self.OP.get("docs_url") or "")) or self.OP
             fixed_model = self.MODEL or _model_from_op(current)
+            if profile is not None:
+                current = profile.apply(current)
             if is_llm:
                 return _execute_llm(current, fixed_model, kwargs)
             current_market = str(current.get("endpoint") or "") == "/api/v1/jobs/createTask" or market
@@ -1728,6 +1889,14 @@ def generated_node_mappings() -> tuple[dict[str, type], dict[str, str]]:
                 classes[node_id] = make_model_node(op, model)
                 base = display_name_for(op, model)
                 names[node_id] = base if len(variants) == 1 else f"{base} · {_pretty_model_variant(model)}"
+                for profile in (*video_profiles_for(op, model), *image_profiles_for(op, model)):
+                    classes[profile.node_id] = make_model_node(op, model, profile=profile)
+                    names[profile.node_id] = profile.title
+                for profile in speech_profiles_for(op, model):
+                    node = make_model_node(op, model, profile=profile)
+                    node.CATEGORY = f"KIE Next/Audio/ElevenLabs/{profile.category}"
+                    classes[profile.node_id] = node
+                    names[profile.node_id] = profile.title
                 if model in (op.get("model_aliases") or {}):
                     classes[node_id].CATEGORY = "KIE Next/Advanced/Compatibility"
                     names[node_id] = base + " (legacy)"

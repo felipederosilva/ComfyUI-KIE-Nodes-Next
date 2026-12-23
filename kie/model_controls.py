@@ -7,6 +7,9 @@ from typing import Any
 
 KIE_PROVIDER_DEFAULT = "Provider default"
 SEEDANCE_FLASH = "bytedance/seedance-2-5-flash"
+SEEDANCE_OMNI = {
+    "bytedance/seedance-2-5", SEEDANCE_FLASH, "bytedance/seedance-2-6", "bytedance/seedance-2-6-flash",
+}
 KLING_FLASH_KEYFRAME = "kling-4.0/flash-keyframe-to-video"
 KLING_FLASH_REFERENCE = "kling-4.0/flash-reference-to-video"
 KLING_IMAGE = "kling-4-0/image"
@@ -34,13 +37,12 @@ def input_field_options(model: str, name: str, hint: dict[str, Any]) -> dict[str
         if name == "output_compression":
             options.update({"minimum": -1, "default": -1})
             options["description"] = "JPEG or WebP only. Use -1 for the provider default, or set compression from 0 to 100."
-    if model == SEEDANCE_FLASH and name == "duration":
-        options.update({"enum": [-1, *range(4, 31)], "default": -1})
-    if (model, name) in {
-        (SEEDANCE_FLASH, "omni_reference_task_type"),
+    if model in SEEDANCE_OMNI - {"bytedance/seedance-2-5"} and name == "duration":
+        options.update({"enum": [-1, *range(4, 31)], "default": hint.get("default", -1)})
+    if ((model in SEEDANCE_OMNI and name == "omni_reference_task_type") or (model, name) in {
         (KLING_FLASH_REFERENCE, "aspect_ratio"),
         (NEMOTRON_TRANSCRIBE, "target_language"),
-    } and hint.get("enum"):
+    }) and hint.get("enum"):
         options.update({"enum": [KIE_PROVIDER_DEFAULT, *hint["enum"]], "default": KIE_PROVIDER_DEFAULT})
     if model == GEMINI_OMNI_12 and name == "character_ids":
         options["default"] = []

@@ -1,3 +1,11 @@
+# v0.6.5 — December Model Controls
+
+- Reconciles 288 live KIE Market entries with 308 official English API pages. The combined catalog has 323 IDs across 337 operations. Three entries without a Market schema use documented fallbacks.
+- Adds 90 dedicated video, image, and speech modes. Seedance, Wan, Kling, Veo and Gemini Omni use workflow-specific sockets, Kling Omni has timed storyboard inputs, Nano Banana 3 includes image editing with a native MASK, and ElevenLabs v4 offers dialogue turns with individual voices.
+- Adds Seed3D GLB and archive outputs, ordered Seed Audio stems, image series and layer outputs, and GPT Image 2.6 GIF frames and timing. Claude Opus and Sonnet 5.6 expose adaptive effort through the documented Messages API.
+- Uses native ComfyUI labels, tooltips and advanced input grouping. Preserves the 388 generated node IDs from v0.6.4 and their existing output positions. Restart ComfyUI and review saved widget values where model controls changed.
+- Validated catalog registration, request building and result handling without submitting paid generations.
+
 # v0.6.4 — November Model Refresh
 
 - Reconciles 265 live KIE Market entries and 280 official English API pages. The combined catalog has 291 IDs and 307 operations. Gemini 3.8 Flash TTS retains its documented definition because the Market schema is unavailable.

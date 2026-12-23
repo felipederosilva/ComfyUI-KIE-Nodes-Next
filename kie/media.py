@@ -251,10 +251,11 @@ def download_to_temp_file(client: KIEClient, url: str, suffix: str = "") -> str:
     return path
 
 
-def download_audio_object(client: KIEClient, url: str):
+def download_audio_object(client: KIEClient, url: str, *, output_format: str = ""):
     """Download generated audio and decode it to ComfyUI's standard AUDIO dict."""
     content = client.download_bytes(url)
-    suffix = _result_suffix(url, ".mp3")
+    fallback_suffix = {"wav": ".wav", "flac": ".flac", "aac": ".aac", "ogg": ".ogg"}.get(output_format.lower(), ".mp3")
+    suffix = _result_suffix(url, fallback_suffix)
     path = persist_result_bytes(content, url, kind="audio", fallback_suffix=suffix)
     if path is None:
         path = os.path.join(_comfy_temp_dir(), f"kie_audio_{uuid.uuid4().hex}{suffix}")
@@ -270,20 +271,15 @@ def download_audio_object(client: KIEClient, url: str):
             with av.open(path) as container:
                 stream = container.streams.audio[0]
                 sample_rate = int(stream.codec_context.sample_rate or 44100)
-                channels = int(getattr(stream, "channels", 0) or 1)
+                # Decode to planar float so packed stereo stays two channels and
+                # each input sample format is normalized by FFmpeg.
+                resampler = av.AudioResampler(format="fltp")
                 for frame in container.decode(stream):
-                    arr = torch.from_numpy(frame.to_ndarray())
-                    if arr.ndim == 1:
-                        arr = arr.unsqueeze(0)
-                    if arr.shape[0] != channels and arr.shape[-1] == channels:
-                        arr = arr.transpose(0, 1)
-                    frames.append(arr.float())
+                    frames.extend(torch.from_numpy(part.to_ndarray()) for part in resampler.resample(frame))
+                frames.extend(torch.from_numpy(part.to_ndarray()) for part in resampler.resample(None))
             if not frames:
                 raise RuntimeError("No audio frames decoded")
             waveform = torch.cat(frames, dim=1)
-            # Normalize integer PCM returned by PyAV.
-            if waveform.abs().max() > 2.0:
-                waveform = waveform / 32768.0
         except Exception as fallback_exc:
             raise KIEAPIError(
                 f"Generated audio downloaded, but ComfyUI could not decode it ({exc}; {fallback_exc}). URL: {url}"
